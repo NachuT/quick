@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Aspectum</title>
+    <link rel="stylesheet" href="style.css">
+
+    <script src="https://unpkg.com/htmx.org@1.9.10"></script>
+
+    <script src="https://unpkg.com/htmx.org@1.9.10"></script>
+</head>
+<body>
+    <div class="container">
+        <div id="vrView" class="vr-view" 
+             hx-post="/api/process-frame" 
+             hx-trigger="click, touchstart" 
+             hx-target="#status"
+             hx-indicator="#loading">
+            <div class="eye-view">
+                <div class="left-eye">
+                    <canvas id="leftCanvas" class="video-feed"></canvas>
+                </div>
+            </div>
+            <div class="eye-view">
+                <div class="right-eye">
+                    <canvas id="rightCanvas" class="video-feed"></canvas>
+                </div>
+            </div>
+        </div>
+
+        <div class="color-select-container">
+            <select id="colorModeSelect" class="color-select">
+                <option value="0">Normal Vision</option>
+                <option value="1">Protanopia Simulation</option>
+                <option value="2">Deuteranopia Simulation</option>
+                <option value="3">Tritanopia Simulation</option>
+                <option value="4" selected>Protanopia Daltonize</option>
+                <option value="5">Deuteranopia Daltonize</option>
+                <option value="6">Tritanopia Daltonize</option>
+            </select>
+        </div>
+
+        <video id="cameraVideo" style="position: fixed; top: 10px; left: 10px; width: 2px; height: 1.5px; border: 2px solid red; z-index: 1001;" autoplay muted playsinline></video>
+
+        <div id="welcomeOverlay" class="welcome-overlay">
+            <div class="welcome-box">
+                <h1 class="welcome-title">Aspectum VR</h1>
+                <p class="welcome-subtitle">Choose a vision filter above, then click below to launch your VR camera stream.</p>
+                <button id="startCameraBtn" class="launch-btn">Launch VR Stream</button>
+            </div>
+        </div>
+
+        <div id="status" class="status"></div>
+        <div id="loading" class="loading hidden">
+            <div class="spinner"></div>
+            <p>Processing frame...</p>
+        </div>
+    </div>
+
+    <script>
+        class HighPerformanceVR {
+            constructor() {
+                this.cameraVideo = document.getElementById('cameraVideo');
+                this.leftCanvas = document.getElementById('leftCanvas');
+                this.rightCanvas = document.getElementById('rightCanvas');
+                this.vrView = document.getElementById('vrView');
+
+                this.stream = null;
+                this.isRunning = false;
+                this.lastFrameTime = 0;
+                this.targetFPS = 30; 
+
+                this.leftGl = null;
+                this.rightGl = null;
+                this.leftProgram = null;
+                this.rightProgram = null;
+                this.leftTexture = null;
+                this.rightTexture = null;
+                this.leftUniforms = {};
+                this.rightUniforms = {};
+
+                this.colorMode = 4; // Default to Protanopia Daltonize for high visual utility
+                this.colorModeSelect = document.getElementById('colorModeSelect');
+                this.sharpnessLevel = 2.5;
+
+                this.startCameraBtn = document.getElementById('startCameraBtn');
+                this.welcomeOverlay = document.getElementById('welcomeOverlay');
+
+                this.initWebGL();
+                this.setupCanvas();
+                this.initEventListeners();
+                if (this.startCameraBtn) {
+                    this.startCameraBtn.addEventListener('click', () => this.launchApp());
+                }
+            }
+
+            initWebGL() {
+                try {
+                    this.leftGl = this.leftCanvas.getContext('webgl', { preserveDrawingBuffer: true });
+                    this.rightGl = this.rightCanvas.getContext('webgl', { preserveDrawingBuffer: true });
+
+                    if (!this.leftGl || !this.rightGl) {
+                        throw new Error('WebGL not supported');
+                    }
+
+                    this.leftProgram = this.setupWebGLContext(this.leftGl, 'left');
+                    this.rightProgram = this.setupWebGLContext(this.rightGl, 'right');
+                    console.log('✅ WebGL Initialized successfully on both canvases!');
+                } catch (error) {
+                    console.error('❌ WebGL initialization failed:', error);
+                }
+            }
+
+            setupWebGLContext(gl, side) {
+                const vertexShaderSource = `
+                    attribute vec2 a_position;
+                    attribute vec2 a_texCoord;
+                    varying vec2 v_texCoord;
+                    void main() {
+                        gl_Position = vec4(a_position, 0.0, 1.0);
+                        v_texCoord = a_texCoord;
+                    }
+                `;
+
+                const fragmentShaderSource = `
+                    precision highp float;
+                    uniform sampler2D u_texture;
+                    uniform int u_colorMode;
+                    uniform float u_contrast;
+                    uniform float u_brightness;
+                    uniform float u_sharpness;
+                    uniform vec2 u_resolution;
+                    varying vec2 v_texCoord;
+
+                    float getEdge(sampler2D tex, vec2 coord, vec2 resolution) {
+                        vec2 texel = 1.0 / resolution;
+                        float tl = length(texture2D(tex, coord + vec2(-texel.x, -texel.y)).rgb);
+                        float tm = length(texture2D(tex, coord + vec2(0.0, -texel.y)).rgb);
+                        float tr = length(texture2D(tex, coord + vec2(texel.x, -texel.y)).rgb);
+                        float ml = length(texture2D(tex, coord + vec2(-texel.x, 0.0)).rgb);
+                        float mm = length(texture2D(tex, coord).rgb);
+                        float mr = length(texture2D(tex, coord + vec2(texel.x, 0.0)).rgb);
+                        float bl = length(texture2D(tex, coord + vec2(-texel.x, texel.y)).rgb);
+                        float bm = length(texture2D(tex, coord + vec2(0.0, texel.y)).rgb);
+                        float br = length(texture2D(tex, coord + vec2(texel.x, texel.y)).rgb);
+                        float edge = abs(-tl - tm - tr - ml + 8.0*mm - mr - bl - bm - br);
+                        return edge;
+                    }
+
+                    void main() {
+                        vec4 color = texture2D(u_texture, v_texCoord);
+                        vec3 rgb = color.rgb;
+                        vec3 outColor = rgb;
+
+                        if (u_colorMode > 0) {
+                            float L = (17.8824 * rgb.r) + (43.5161 * rgb.g) + (4.11935 * rgb.b);
+                            float M = (3.45565 * rgb.r) + (27.1554 * rgb.g) + (3.86714 * rgb.b);
+                            float S = (0.0299566 * rgb.r) + (0.184309 * rgb.g) + (1.46709 * rgb.b);
+
+                            float l = L;
+                            float m = M;
+                            float s = S;
+
+                            if (u_colorMode == 1 || u_colorMode == 4) {
+                                l = 0.0 * L + 2.02344 * M - 2.52581 * S;
+                                m = 0.0 * L + 1.0 * M + 0.0 * S;
+                                s = 0.0 * L + 0.0 * M + 1.0 * S;
+                            } else if (u_colorMode == 2 || u_colorMode == 5) {
+                                l = 1.0 * L + 0.0 * M + 0.0 * S;
+                                m = 0.494207 * L + 0.0 * M + 1.24827 * S;
+                                s = 0.0 * L + 0.0 * M + 1.0 * S;
+                            } else if (u_colorMode == 3 || u_colorMode == 6) {
+                                l = 1.0 * L + 0.0 * M + 0.0 * S;
+                                m = 0.0 * L + 1.0 * M + 0.0 * S;
+                                s = -0.395913 * L + 0.801109 * M + 0.0 * S;
+                            }
+
+                            vec3 simulated;
+                            simulated.r = (0.0809444479 * l) + (-0.130504409 * m) + (0.116721066 * s);
+                            simulated.g = (-0.0102485335 * l) + (0.0540193266 * m) + (-0.113614708 * s);
+                            simulated.b = (-0.000365296938 * l) + (-0.00412161469 * m) + (0.693511405 * s);
+                            simulated = clamp(simulated, 0.0, 1.0);
+
+                            if (u_colorMode >= 1 && u_colorMode <= 3) {
+                                outColor = simulated;
+                            } else if (u_colorMode >= 4 && u_colorMode <= 6) {
+                                vec3 error = rgb - simulated;
+                                vec3 correction;
+                                correction.r = 0.0;
+                                correction.g = (error.r * 0.7) + (error.g * 1.0);
+                                correction.b = (error.r * 0.7) + (error.b * 1.0);
+                                outColor = rgb + correction;
+                            }
+                        }
+
+                        outColor = (outColor - 0.5) * u_contrast + 0.5 + u_brightness;
+                        outColor = clamp(outColor, 0.0, 1.0);
+
+                        float edge = getEdge(u_texture, v_texCoord, u_resolution);
+                        outColor += edge * u_sharpness * 0.1;
+
+                        gl_FragColor = vec4(clamp(outColor, 0.0, 1.0), color.a);
+                    }
+                `;
+
+                const vertexShader = this.createShader(gl, gl.VERTEX_SHADER, vertexShaderSource);
+                const fragmentShader = this.createShader(gl, gl.FRAGMENT_SHADER, fragmentShaderSource);
+                const program = this.createProgram(gl, vertexShader, fragmentShader);
+                gl.useProgram(program);
+
+                const positionLocation = gl.getAttribLocation(program, 'a_position');
+                const texCoordLocation = gl.getAttribLocation(program, 'a_texCoord');
+
+                const uniforms = {
+                    texture: gl.getUniformLocation(program, 'u_texture'),
+                    colorMode: gl.getUniformLocation(program, 'u_colorMode'),
+                    contrast: gl.getUniformLocation(program, 'u_contrast'),
+                    brightness: gl.getUniformLocation(program, 'u_brightness'),
+                    sharpness: gl.getUniformLocation(program, 'u_sharpness'),
+                    resolution: gl.getUniformLocation(program, 'u_resolution')
+                };
+
+                if (side === 'left') { this.leftUniforms = uniforms; } else { this.rightUniforms = uniforms; }
+
+                const positionBuffer = gl.createBuffer();
+                gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
+                gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+
+                const texCoordBuffer = gl.createBuffer();
+                gl.bindBuffer(gl.ARRAY_BUFFER, texCoordBuffer);
+                gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 1, 1, 1, 0, 0, 1, 0]), gl.STATIC_DRAW);
+
+                gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
+                gl.enableVertexAttribArray(positionLocation);
+                gl.vertexAttribPointer(positionLocation, 2, gl.FLOAT, false, 0, 0);
+
+                gl.bindBuffer(gl.ARRAY_BUFFER, texCoordBuffer);
+                gl.enableVertexAttribArray(texCoordLocation);
+                gl.vertexAttribPointer(texCoordLocation, 2, gl.FLOAT, false, 0, 0);
+
+                const texture = gl.createTexture();
+                gl.bindTexture(gl.TEXTURE_2D, texture);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+                if (side === 'left') { this.leftTexture = texture; } else { this.rightTexture = texture; }
+
+                return program;
+            }
+
+            createShader(gl, type, source) {
+                const shader = gl.createShader(type);
+                gl.shaderSource(shader, source);
+                gl.compileShader(shader);
+                if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+                    console.error('Shader compilation error:', gl.getShaderInfoLog(shader));
+                    gl.deleteShader(shader);
+                    return null;
+                }
+                return shader;
+            }
+
+            createProgram(gl, vertexShader, fragmentShader) {
+                const program = gl.createProgram();
+                gl.attachShader(program, vertexShader);
+                gl.attachShader(program, fragmentShader);
+                gl.linkProgram(program);
+                if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+                    console.error('Program linking error:', gl.getProgramInfoLog(program));
+                    gl.deleteProgram(program);
+                    return null;
+                }
+                return program;
+            }
+
+            setupCanvas() {
+                this.leftCanvas.width = window.innerWidth / 2;
+                this.leftCanvas.height = window.innerHeight;
+                this.rightCanvas.width = window.innerWidth / 2;
+                this.rightCanvas.height = window.innerHeight;
+                if (this.leftGl) this.leftGl.viewport(0, 0, this.leftCanvas.width, this.leftCanvas.height);
+                if (this.rightGl) this.rightGl.viewport(0, 0, this.rightCanvas.width, this.rightCanvas.height);
+            }
+
+            initEventListeners() {
+                console.log('🎯 HTMX event listeners configured');
+                if (this.colorModeSelect) {
+                    this.colorModeSelect.addEventListener('change', (e) => {
+                        this.colorMode = parseInt(e.target.value, 10);
+                    });
+                }
+                window.addEventListener('resize', () => this.handleResize());
+                window.addEventListener('beforeunload', () => this.cleanup());
+            }
+
+            async launchApp() {
+                if (this.welcomeOverlay) {
+                    this.welcomeOverlay.classList.add('hidden');
+                }
+                await this.startCamera();
+                this.startProcessing();
+            }
+
+            async startCamera() {
+                try {
+                    const constraints = {
+                        video: {
+                            width: { ideal: 1280 },
+                            height: { ideal: 720 },
+                            facingMode: 'environment'
+                        }
+                    };
+
+                    this.stream = await navigator.mediaDevices.getUserMedia(constraints);
+                    this.cameraVideo.srcObject = this.stream;
+
+                    this.cameraVideo.addEventListener('loadedmetadata', () => {
+                        this.isRunning = true;
+                        console.log('📹 Camera started successfully');
+                    });
+
+                } catch (err) {
+                    console.error('❌ Camera error:', err);
+                }
+            }
+
+            startProcessing() {
+                const process = () => {
+                    if (this.isRunning) {
+                        this.processFrame();
+                    }
+                    requestAnimationFrame(process);
+                };
+                process();
+            }
+
+            processFrame() {
+                if (this.cameraVideo.videoWidth === 0 || this.cameraVideo.videoHeight === 0 || !this.leftGl || !this.rightGl) {
+                    return;
+                }
+
+                const now = performance.now();
+                const timeSinceLastFrame = now - this.lastFrameTime;
+                const targetFrameTime = 1000 / this.targetFPS;
+
+                if (timeSinceLastFrame < targetFrameTime) {
+                    return;
+                }
+
+                this.lastFrameTime = now;
+
+                try {
+                    this.renderWithWebGL();
+                } catch (error) {
+                    console.error('WebGL rendering error:', error);
+                }
+            }
+
+            renderWithWebGL() {
+                if (this.leftGl && this.leftProgram) {
+                    this.updateVideoTexture(this.leftGl, this.leftTexture);
+                    this.renderToCanvas(this.leftGl, this.leftUniforms, this.leftProgram);
+                }
+                if (this.rightGl && this.rightProgram) {
+                    this.updateVideoTexture(this.rightGl, this.rightTexture);
+                    this.renderToCanvas(this.rightGl, this.rightUniforms, this.rightProgram);
+                }
+            }
+
+            updateVideoTexture(gl, texture) {
+                gl.bindTexture(gl.TEXTURE_2D, texture);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.cameraVideo);
+            }
+
+            renderToCanvas(gl, uniforms, program) {
+                gl.useProgram(program);
+                gl.uniform1i(uniforms.colorMode, this.colorMode);
+                gl.uniform1f(uniforms.contrast, 1.2);
+                gl.uniform1f(uniforms.brightness, 0.02);
+                gl.uniform1f(uniforms.sharpness, this.sharpnessLevel);
+                gl.uniform2f(uniforms.resolution, this.cameraVideo.videoWidth, this.cameraVideo.videoHeight);
+                gl.uniform1i(uniforms.texture, 0);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+                gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+            }
+
+            handleResize() {
+                this.setupCanvas();
+            }
+
+            cleanup() {
+                if (this.stream) {
+                    this.stream.getTracks().forEach(track => track.stop());
+                    this.stream = null;
+                }
+                this.isRunning = false;
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', () => {
+            new HighPerformanceVR();
+        });
+
+        document.body.addEventListener('htmx:beforeRequest', function(evt) {
+            console.log('starting...');
+        });
+
+        document.body.addEventListener('htmx:afterRequest', function(evt) {
+            console.log('HTMX request completed');
+        });
+
+        document.body.addEventListener('htmx:responseError', function(evt) {
+            console.error('HTMX request failed:', evt.detail);
+        });
+    </script>
+</body>
+</html>
